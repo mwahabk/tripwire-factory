@@ -6,12 +6,18 @@ _VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{
 
 
 @functools.lru_cache(maxsize=65536)
-def parse_version(text):
-    """'1.10.0' -> (1, 10, 0). Raises ValueError for anything that is not a version."""
-    found = _VERSION.fullmatch(text) if isinstance(text, str) else None
+def _parse(text):
+    found = _VERSION.fullmatch(text)
     if not found:
         raise ValueError("not a version: %r" % (text,))
     return (int(found.group(1)), int(found.group(2)), int(found.group(3)))
+
+
+def parse_version(text):
+    """'1.10.0' -> (1, 10, 0). Raises ValueError for anything that is not a version."""
+    if not isinstance(text, str):
+        raise ValueError("not a version: %r" % (text,))
+    return _parse(text)
 
 
 def fmt_version(version):

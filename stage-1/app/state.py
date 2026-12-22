@@ -238,8 +238,13 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     @classmethod
     def _from_export(cls, doc):  # pylint: disable=too-many-locals,too-many-branches
-        if not isinstance(doc, dict) or doc.get("format") != FORMAT:
+        keys = ("format", "highest_day", "teams", "roles", "tokens_seen", "deployments",
+                "releases", "advisories", "exposures", "plans", "idempotency")
+        if not isinstance(doc, dict) or doc.get("format") != FORMAT or set(doc) != set(keys):
             raise ValueError("not an export document")
+        for name in keys[2:]:
+            if not isinstance(doc[name], dict if name == "roles" else list):
+                raise ValueError("%s has the wrong type" % name)
         self = cls()
         highest = v.day(doc["highest_day"])
         for team in doc["teams"]:
@@ -310,6 +315,15 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 v.obj(up, ("deployment_id", "package", "version"))
             self.plans[v.day(plan["day"])] = {"day": plan["day"], "slots": plan["slots"],
                                               "upgrades": [dict(u) for u in plan["upgrades"]]}
+        seen_days = [r["day"] for r in doc["releases"]] + [a["published_day"] for a in doc["advisories"]] \
+            + [p["day"] for p in doc["plans"]] + [d["last_scan_day"] for d in doc["deployments"]
+                                                  if d["last_scan_day"] is not None]
+        if highest < max(seen_days, default=0):
+            raise ValueError("highest_day is below the data")
+        for dep in self.deployments.values():
+            for package, running in dep["packages"].items():
+                if running not in self.releases.get(package, ()):
+                    raise ValueError("a deployment runs an unreleased version")
         self.highest = highest
         for rec in doc["idempotency"]:
             v.obj(rec, ("role", "key", "path", "body", "status", "response"))

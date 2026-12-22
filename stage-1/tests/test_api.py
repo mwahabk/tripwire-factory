@@ -146,6 +146,39 @@ class Rules(Base):
                                                          "day": 0}, token=FEED, key="x" * 201)[0],
                          422)
 
+    def test_wrong_types_are_422_never_5xx(self):
+        self.libz()
+        odd = (["1.0.0"], {}, True, 1.5, {"a": 1}, "")
+        for x in odd:
+            for path, body, tok in (
+                    ("/releases", {"package": "a", "version": x, "day": 0}, FEED),
+                    ("/releases", {"package": x, "version": "1.0.0", "day": 0}, FEED),
+                    ("/deployments/d1/scans", {"day": 5, "packages": [{"package": "libz", "version": x}]}, SCAN),
+                    ("/deployments/d1/scans", {"day": 5, "packages": [{"package": x, "version": "1.0.0"}]}, SCAN),
+                    ("/deployments/d1/scans", {"day": 5, "packages": x}, SCAN),
+                    ("/advisories", {"advisory_id": "Z", "package": "libz", "severity": 1, "likelihood": 1,
+                                     "day": 5, "ranges": [{"introduced": x, "fixed": None}]}, FEED),
+                    ("/advisories", {"advisory_id": x, "package": "libz", "severity": 1, "likelihood": 1,
+                                     "day": 5, "ranges": [{"introduced": None, "fixed": None}]}, FEED),
+                    ("/advisories", {"advisory_id": "Z", "package": "libz", "severity": 1, "likelihood": 1,
+                                     "day": 5, "ranges": x}, FEED),
+                    ("/tokens", {"role": x, "token": "q", "day": 5}, OPS),
+                    ("/tokens", {"team_id": x, "token": "q", "day": 5}, OPS),
+                    ("/tokens", {"role": "feed", "token": x, "day": 5}, OPS),
+                    ("/deployments/d1/changes", {"day": 5, "windows": x}, OPS),
+                    ("/deployments/d1/changes", {"day": 5, "criticality": x}, OPS),
+                    ("/plans", {"day": x, "slots": 1}, OPS)):
+                r = self.post(path, body, tok)
+                self.assertEqual(r[0], 422, (path, body, r))
+
+    def test_import_rejects_foreign_documents(self):
+        self.libz()
+        doc = self.call("GET", "/_test/export")[1]
+        for bad in (dict(doc, extra=1), dict(doc, releases={}), dict(doc, highest_day=0),
+                    dict(doc, releases=[r for r in doc["releases"] if r["version"] != "1.0.0"])):
+            self.assertEqual(self.call("POST", "/_test/import", bad)[0], 422)
+        self.assertEqual(self.call("GET", "/_test/export")[1], doc)
+
     def test_ranges(self):
         base = {"advisory_id": "A", "package": "libz", "severity": 1, "likelihood": 1, "day": 0}
         for rng in ([], [{"introduced": "1.0.0", "fixed": "1.0.0"}],
