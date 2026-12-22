@@ -23,8 +23,8 @@ EXPLOIT_MULT = 10
 OVERDUE_MULT = 5
 MAX_GAP = 21
 PROACTIVE = 1
-BUNDLE_NODES = 4000
-FALLBACK_NODES = 3000
+BUNDLE_NODES = 3000
+FALLBACK_NODES = 12000
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 
 
@@ -457,9 +457,10 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
                     continue
                 if dep_set.get(dep_id) and pkg in dep_set[dep_id]:
                     continue
-                nodes[0] = 0
+                if nodes[0] > BUNDLE_NODES + FALLBACK_NODES:
+                    break
                 tg = closing_targets(dep_id, pkg, 99)
-                got = find_set(dep_id, pkg, tg, slots - len(units), FALLBACK_NODES)
+                got = find_set(dep_id, pkg, tg, slots - len(units), nodes[0] + 400)
                 if got:
                     for q, kt in sorted(got.items()):
                         add(dep_id, q, kt[0], kt[1])
