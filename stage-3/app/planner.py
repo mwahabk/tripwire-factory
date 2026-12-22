@@ -4,6 +4,10 @@ choose_upgrades(day, slots, deployments, releases, advisories, open_exposures,
                 frozen=frozenset(), future_freezes=None)
   -> [(deployment_id, (ecosystem, package), version_text)]
 
+requires: {(eco, pkg): {sortkey: [(required_pkg_key, lo_sortkey|None, hi_sortkey|None), ...]}}
+  (a (key, (lo, hi)) pair is accepted too).  An entry lists what the release of that version
+  requires; a requirement holds when the deployment runs the package at lo <= v < hi.
+
 Package keys are (ecosystem, package) tuples; versions are opaque sort keys (equal key = same
 version).  releases: {pkg: ascending [(sortkey, text)]} (yanked already removed; for equal keys
 the earliest-released text first).  Slot accounting (spec stage 2): upgrades of one non-plain
@@ -126,7 +130,9 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
             rq = requires.get(key)
             if not rq:
                 continue
-            for rp, lo, hi in rq.get(v, ()):
+            for e in rq.get(v, ()):
+                rp = e[0]
+                lo, hi = (e[1], e[2]) if len(e) == 3 else e[1]
                 if key in extra or rp in extra:
                     rv = running.get(rp)
                     if rv is None or (lo is not None and rv < lo) or (hi is not None and rv >= hi):
