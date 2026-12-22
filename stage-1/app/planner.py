@@ -10,6 +10,7 @@ further allowed upgrade would close an open exposure.
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 
 # --- tunables (module-level constants only) -------------------------------------------------
 EXPLOIT_MEAN_DAYS = 10.0   # mean days from publication to exploitation, given it happens
@@ -76,13 +77,45 @@ def _stream_value(crit, adv, opened, day, horizon, probs):
     return total
 
 
+def _unit_stream(adv, opened, day, horizon, probs):
+    """Expected weight stream per unit of criticality."""
+    return _stream_value(1, adv, opened, day, horizon, probs)
+
+
 def choose_upgrades(day, slots, deployments, releases, advisories, open_exposures):
     if slots <= 0 or not deployments:
         return []
+    # per-package: advisories, range boundaries -> equivalence classes of versions
     by_pkg = {}
     for aid, adv in advisories.items():
         by_pkg.setdefault(adv["package"], []).append(aid)
-    # group open exposures by (deployment, package) for windowed deployments
+    pkg_info = {}
+
+    def info(pkg):
+        got = pkg_info.get(pkg)
+        if got is None:
+            bounds = set()
+            for aid in by_pkg.get(pkg, ()):
+                for lo, hi in advisories[aid]["ranges"]:
+                    if lo is not None:
+                        bounds.add(lo)
+                    if hi is not None:
+                        bounds.add(hi)
+            bounds = sorted(bounds)
+            got = (bounds, {})
+            pkg_info[pkg] = got
+        return got
+
+    def cover_of(pkg, v):
+        bounds, covers = info(pkg)
+        cls = bisect_right(bounds, v)
+        c = covers.get(cls)
+        if c is None:
+            c = frozenset(aid for aid in by_pkg.get(pkg, ())
+                          if _in_ranges(v, advisories[aid]["ranges"]))
+            covers[cls] = c
+        return cls, c
+
     groups = {}
     for (dep_id, aid), opened in open_exposures.items():
         dep = deployments.get(dep_id)
@@ -94,43 +127,52 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
             continue
         groups.setdefault((dep_id, pkg), []).append((aid, opened))
     prob_cache = {}
+    unit_cache = {}
+
+    def unit(aid, opened, horizon):
+        k = (aid, opened, horizon)
+        u = unit_cache.get(k)
+        if u is None:
+            pk = (aid, horizon)
+            pr = prob_cache.get(pk)
+            if pr is None:
+                pr = prob_cache[pk] = _exploit_probs(advisories[aid], day, horizon)
+            u = unit_cache[k] = _unit_stream(advisories[aid], opened, day, horizon, pr)
+        return u
+
     scored = []
     for (dep_id, pkg), exps in groups.items():
         dep = deployments[dep_id]
         running = dep["packages"][pkg]
-        newer = [v for v in releases.get(pkg, ()) if v > running]
-        if not newer:
+        rel = releases.get(pkg, ())
+        if not rel or rel[-1] <= running:
             continue
+        start = bisect_right(rel, running)
         horizon = max(1, int(round(GAP_WEIGHT * _gap(dep["windows"], day))) + int(EXTRA_HORIZON))
         crit = dep["criticality"]
-        exp_ids = {aid for aid, _ in exps}
-
-        def adv_probs(aid):
-            k = (aid, horizon)
-            if k not in prob_cache:
-                prob_cache[k] = _exploit_probs(advisories[aid], day, horizon)
-            return prob_cache[k]
-
-        stream = {aid: _stream_value(crit, advisories[aid], opened, day, horizon, adv_probs(aid))
-                  for aid, opened in exps}
-        others = [aid for aid in by_pkg.get(pkg, ()) if aid not in exp_ids]
+        stream = {aid: crit * unit(aid, opened, horizon) for aid, opened in exps}
+        total = sum(stream.values())
+        nexp = len(stream)
+        seen = set()
         best = None
-        for v in newer:
-            closed = 0.0
-            nclosed = 0
-            for aid in exp_ids:
-                if not _in_ranges(v, advisories[aid]["ranges"]):
-                    closed += stream[aid]
-                    nclosed += 1
-            if nclosed == 0:
+        for idx in range(len(rel) - 1, start - 1, -1):
+            v = rel[idx]
+            cls, cover = cover_of(pkg, v)
+            if cls in seen:
                 continue
+            seen.add(cls)
+            hit = 0
+            hit_sum = 0.0
             opened_cost = 0.0
-            for aid in others:
-                if _in_ranges(v, advisories[aid]["ranges"]):
-                    opened_cost += _stream_value(crit, advisories[aid], day, day, horizon,
-                                                 adv_probs(aid))
-            net = closed - opened_cost
-            # prefer higher net, then newer version (fewer future exposures)
+            for aid in cover:
+                if aid in stream:
+                    hit += 1
+                    hit_sum += stream[aid]
+                else:
+                    opened_cost += crit * unit(aid, day, horizon)
+            if hit == nexp:
+                continue
+            net = (total - hit_sum) - opened_cost
             key = (net, v)
             if best is None or key > best[0]:
                 best = (key, v)
