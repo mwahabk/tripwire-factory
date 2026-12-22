@@ -22,6 +22,7 @@ GAP_WEIGHT = 0.5
 EXPLOIT_MULT = 10
 OVERDUE_MULT = 5
 MAX_GAP = 21
+PROACTIVE = 1
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 
 
@@ -195,7 +196,8 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
     used = 0
     heap = []
     pools = {}             # non-plain pkg -> {dep_id: cands}
-    picked_cls = {}        # non-plain pkg -> {cls: (key, text)} versions already taking a slot
+    picked_cls = {}        # non-plain pkg -> {cls: text} versions already taking a slot
+    picked_key = {}        # (pkg, cls) -> sort key
     stamp = {}
 
     for (dep_id, pkg), c in cands.items():
@@ -253,6 +255,7 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
             chosen.append((d, pkg, text))
             del pool[d]
         picked_cls.setdefault(pkg, {})[cls] = text
+        picked_key[(pkg, cls)] = v
         used += 1
         if pool:
             stamp[pkg] += 1
@@ -269,5 +272,20 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
                         if c in picked_cls.get(pkg, ())]
                 if opts:
                     net, _, cls = max(opts, key=lambda o: (o[0], o[1]))
+                    chosen.append((d, pkg, picked_cls[pkg][cls]))
+    if PROACTIVE and picked_cls:
+        assigned = {(d, p) for d, p, _ in chosen}
+        for pkg in sorted(picked_cls):
+            for cls in sorted(picked_cls[pkg]):
+                v = picked_key[(pkg, cls)]
+                if cover_of(pkg, v)[1]:
+                    continue
+                for d in sorted(deployments):
+                    dep = deployments[d]
+                    run = dep['packages'].get(pkg)
+                    if (run is None or run >= v or d in frozen or (d, pkg) in assigned
+                            or day % 7 not in dep['windows']):
+                        continue
+                    assigned.add((d, pkg))
                     chosen.append((d, pkg, picked_cls[pkg][cls]))
     return chosen
