@@ -50,11 +50,15 @@ def versions(eco, i):
 ecos = ("plain", "wren", "heron", "crane")
 pkgs = [(ecos[i % 4], "p%d" % i) for i in range(100)]
 released = {}
-for eco, name in pkgs:
+for idx, (eco, name) in enumerate(pkgs):
     released[(eco, name)] = []
     for i in range(30):
         text = versions(eco, i)
-        post("/releases", {"ecosystem": eco, "package": name, "version": text, "day": 0}, "F")
+        body = {"ecosystem": eco, "package": name, "version": text, "day": 0}
+        if i % 3 == 0:                        # requirements on another package of the ecosystem
+            body["requires"] = [{"package": "p%d" % ((idx + 4) % 100),
+                                 "range": {"introduced": None, "fixed": None}}]
+        post("/releases", body, "F")
         released[(eco, name)].append(text)
 for a in range(600):
     eco, name = pkgs[rng.randrange(100)]
@@ -75,6 +79,9 @@ for label, method, path, body, token in (
         ("summary", "GET", "/summary", None, "O"), ("dashboard", "GET", "/dashboard", None, None),
         ("exposures500", "GET", "/exposures?limit=500", None, "O"),
         ("exposures-team", "GET", "/exposures?limit=500", None, "tt1"),
+        ("exposures-as_of", "GET", "/exposures?limit=500&as_of=2", None, "O"),
+        ("summary-as_of", "GET", "/summary?as_of=2", None, "O"),
+        ("deployment-as_of", "GET", "/deployments/d7?as_of=2", None, "O"),
         ("plan1000", "POST", "/plans", {"day": 3, "slots": 1000}, "O"),
         ("plan0", "POST", "/plans", {"day": 4, "slots": 0}, "O"),
         ("export", "GET", "/_test/export", None, None)):
