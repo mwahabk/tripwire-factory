@@ -11,6 +11,7 @@ import threading
 import urllib.parse
 
 from . import baseline_planner
+from . import deps
 from . import validate as v
 from .journal import Journal
 from .state import State, scope_of, validate_reset
@@ -56,6 +57,7 @@ ROUTES = [
 ]
 ROUTES = [(m, re.compile(p), h, c) for m, p, h, c in ROUTES]
 LIMIT = re.compile(r"[0-9]{1,9}")
+ASOF = re.compile(r"[0-9]{1,18}")
 AFTER = re.compile(r"([A-Za-z0-9_.:-]{1,64})/([A-Za-z0-9_.:-]{1,64})")
 
 
@@ -233,10 +235,12 @@ class Service:  # pylint: disable=too-many-public-methods
         who = self.caller(callers, headers)
 
         def parse(body):
-            v.obj(body, ("package", "version", "day"), ("ecosystem",))
+            v.obj(body, ("package", "version", "day"), ("ecosystem", "requires"))
             eco = v.optional_ecosystem(body)
             v.version(body["version"], eco)
-            return {"ecosystem": eco, "package": v.package_name(body["package"]),
+            name = v.package_name(body["package"])
+            texts, _ = v.requires(body.get("requires", []), eco, name)
+            return {"ecosystem": eco, "package": name, "requires": texts,
                     "version": body["version"], "day": v.day(body["day"])}
 
         def decide(data):
@@ -244,7 +248,8 @@ class Service:  # pylint: disable=too-many-public-methods
             if key in self.state.rel_text.get((data["ecosystem"], data["package"]), ()):
                 raise v.ApiError(409, "already_released", "already released")
             release = {"ecosystem": data["ecosystem"], "package": data["package"],
-                       "version": data["version"], "day": data["day"]}
+                       "version": data["version"], "day": data["day"],
+                       "requires": data["requires"]}
             return {"release": release}, 201, dict(release, t="release")
 
         return self.mutate(who, path, headers, raw, parse, decide)
@@ -401,11 +406,38 @@ class Service:  # pylint: disable=too-many-public-methods
 
         return self.mutate(who, path, headers, raw, parse, decide)
 
+    @staticmethod
+    def query_dict(query):
+        """The first value of each query parameter."""
+        params = urllib.parse.parse_qs(query, keep_blank_values=True)
+        return {name: values[0] for name, values in params.items()}
+
+    def parse_as_of(self, one):
+        """The `as_of` day of a query, or None; 422 unless a day the service knows."""
+        if "as_of" not in one:
+            return None
+        if not ASOF.fullmatch(one["as_of"]):
+            v.bad("as_of must be a day")
+        day = int(one["as_of"])
+        if day > self.state.highest or day < self.state.floor:
+            v.bad("as_of is not a day the service can show")
+        return day
+
     def do_get_deployment(self, callers, args, _path, _query, headers, _raw):
         """GET /deployments/{id}"""
         who = self.caller(callers, headers)
         self.deployment_for(who, args[0])
-        return {"deployment": self.state.deployment_record(args[0])}, 200
+        as_of = self.parse_as_of(self.query_dict(_query))
+        if as_of is None:
+            return {"deployment": self.state.deployment_record(args[0])}, 200
+        state = self.state
+        crit, windows = state.setting_at(args[0], as_of)
+        scan = state.packages_at(args[0], as_of)
+        running = scan[1] if scan else {}
+        record = state.deployment_record(args[0], packages=running, criticality=crit,
+                                         windows=windows,
+                                         last_scan_day=scan[0] if scan else None)
+        return {"deployment": record}, 200
 
     def do_freezes(self, callers, _args, path, _query, headers, raw):
         """POST /freezes"""
@@ -465,8 +497,7 @@ class Service:  # pylint: disable=too-many-public-methods
         """GET /exposures"""
         who = self.caller(callers, headers)
         state = self.state
-        params = urllib.parse.parse_qs(query, keep_blank_values=True)
-        one = {name: values[0] for name, values in params.items()}
+        one = self.query_dict(query)
         if "deployment_id" in one:
             self.deployment_for(who, one["deployment_id"])
         limit = 100
@@ -482,25 +513,37 @@ class Service:  # pylint: disable=too-many-public-methods
             after = (found.group(1), found.group(2))
         if "ecosystem" in one and one["ecosystem"] not in ECOSYSTEMS:
             v.bad("ecosystem must be one of %s" % ", ".join(ECOSYSTEMS))
-        if "deployment_id" in one:
-            keys = sorted((one["deployment_id"], a) for a in state.dep_exp.get(
-                one["deployment_id"], ()))
-        elif who[0] == "team":
-            keys = sorted(k for d, dep in state.deployments.items() if dep["team_id"] == who[1]
-                          for k in ((d, a) for a in state.dep_exp.get(d, ())))
+        as_of = self.parse_as_of(one)
+        if as_of is None:
+            records = state.exp
+            if "deployment_id" in one:
+                keys = sorted((one["deployment_id"], a) for a in state.dep_exp.get(
+                    one["deployment_id"], ()))
+            elif who[0] == "team":
+                keys = sorted(k for d, dep in state.deployments.items()
+                              if dep["team_id"] == who[1]
+                              for k in ((d, a) for a in state.dep_exp.get(d, ())))
+            else:
+                keys = state.sorted_keys()
         else:
-            keys = state.sorted_keys()
+            records = dict(state.open_at(as_of))
+            keys = sorted(k for k in records
+                          if ("deployment_id" not in one or k[0] == one["deployment_id"])
+                          and (who[0] != "team" or state.deployments[k[0]]["team_id"] == who[1]))
         if "ecosystem" in one:
-            keys = [k for k in keys if state.exp[k]["package"][0] == one["ecosystem"]]
+            keys = [k for k in keys if records[k]["package"][0] == one["ecosystem"]]
         start = bisect.bisect_right(keys, after) if after else 0
         page = keys[start:start + limit + 1]
-        return {"exposures": [state.exposure_record(k, state.exp[k]) for k in page[:limit]],
+        cache = {}
+        return {"exposures": [state.exposure_record(k, records[k], as_of, cache)
+                              for k in page[:limit]],
                 "has_more": len(page) > limit}, 200
 
-    def do_summary(self, callers, _args, _path, _query, headers, _raw):
+    def do_summary(self, callers, _args, _path, query, headers, _raw):
         """GET /summary"""
         self.caller(callers, headers)
-        return self.state.summary(), 200
+        as_of = self.parse_as_of(self.query_dict(query))
+        return (self.state.summary() if as_of is None else self.state.summary_at(as_of)), 200
 
     # ---- plans -------------------------------------------------------------------------
 
@@ -541,9 +584,13 @@ class Service:  # pylint: disable=too-many-public-methods
         if "future_freezes" in _PARAMS:
             extra["future_freezes"] = {d: [s for s in spans if s[1] >= day]
                                        for d, spans in state.freezes.items()}
+        if "requires" in _PARAMS:
+            extra["requires"] = {pkg: dict(by_key) for pkg, by_key in state.rel_req.items()}
         chosen = planner.choose_upgrades(day, slots, deployments, releases, advisories, opened,
                                          frozen, **extra)
-        out, done, shared, cost = [], set(), set(), 0
+        # rule 3 on whole sets: group a deployment's upgrades, keep the valid single-package
+        # ones, then drop a deployment's whole set when its requirements do not hold together
+        per_dep, order = {}, []
         for dep_id, pkg, text in chosen:
             dep = deployments.get(dep_id)
             if dep is None or dep_id in frozen or day % 7 not in dep["windows"] \
@@ -554,17 +601,28 @@ class Service:  # pylint: disable=too-many-public-methods
                 key = sortkey(pkg[0], text)
             except ValueError:
                 continue
-            if running is None or (dep_id, pkg) in done or key <= running \
-                    or not state.released(pkg, key) or (pkg, key) in state.yanked:
+            if running is None or key <= running or not state.released(pkg, key) \
+                    or (pkg, key) in state.yanked or pkg in per_dep.get(dep_id, {}):
                 continue
-            price = 0 if pkg[0] != "plain" and (pkg, key) in shared else 1
+            if dep_id not in per_dep:
+                per_dep[dep_id] = {}
+                order.append(dep_id)
+            per_dep[dep_id][pkg] = key
+        out, shared, cost = [], set(), 0
+        for dep_id in order:
+            new = per_dep[dep_id]
+            running = deployments[dep_id]["packages"]
+            if not deps.set_valid(running, new, state.rel_req):
+                continue
+            added = {(p, k) for p, k in new.items() if p[0] != "plain"} - shared
+            price = len(added) + sum(1 for p in new if p[0] == "plain")
             if cost + price > slots:
                 continue
             cost += price
-            done.add((dep_id, pkg))
-            shared.add((pkg, key))
-            out.append({"deployment_id": dep_id, "ecosystem": pkg[0], "package": pkg[1],
-                        "version": state.rel_text[pkg][key]})
+            shared |= added
+            for pkg, key in new.items():
+                out.append({"deployment_id": dep_id, "ecosystem": pkg[0], "package": pkg[1],
+                            "version": state.rel_text[pkg][key]})
         out.sort(key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
         return out
 

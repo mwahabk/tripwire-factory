@@ -216,7 +216,7 @@ class Rules(Base):
         self.assertEqual(got["has_more"], False)
         self.assertEqual(got["exposures"], [{
             "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0",
-            "opened_day": 1, "fix_by": 31, "exploited": False, "overdue": False}])
+            "opened_day": 1, "fix_by": 31, "exploited": False, "overdue": False, "via": ["libz"]}])
         self.assertEqual(self.call("GET", "/exposures", token=T2)[1]["exposures"], [])
         # criticality change does not move fix_by; weight uses new criticality
         self.assertEqual(self.post("/deployments/d1/changes", {"day": 2, "criticality": 5},
