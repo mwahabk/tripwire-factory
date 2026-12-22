@@ -215,7 +215,7 @@ class Rules(Base):
         got = self.call("GET", "/exposures", token=OPS)[1]
         self.assertEqual(got["has_more"], False)
         self.assertEqual(got["exposures"], [{
-            "deployment_id": "d1", "advisory_id": "A1", "package": "libz", "version": "1.0.0",
+            "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0",
             "opened_day": 1, "fix_by": 31, "exploited": False, "overdue": False}])
         self.assertEqual(self.call("GET", "/exposures", token=T2)[1]["exposures"], [])
         # criticality change does not move fix_by; weight uses new criticality
@@ -249,7 +249,7 @@ class Rules(Base):
             {"package": "libz", "version": "1.0.0"}, {"package": "libz", "version": "1.1.0"}]}, SCAN)
         self.assertEqual(r[0], 422)
         d = self.call("GET", "/deployments/d1", token=T1)[1]["deployment"]
-        self.assertEqual(d["packages"], [{"package": "libz", "version": "1.0.0"}])
+        self.assertEqual(d["packages"], [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}])
         self.assertEqual(d["last_scan_day"], 1)
         self.assertIsNone(self.call("GET", "/deployments/d2", token=OPS)[1]["deployment"]["last_scan_day"])
 
@@ -329,7 +329,7 @@ class Rules(Base):
         r = self.post("/plans", {"day": 1, "slots": 1}, OPS)
         self.assertEqual((r[0], self.code(r)), (409, "already_planned"))
         plan = self.post("/plans", {"day": 3, "slots": 5}, OPS)[1]["plan"]
-        self.assertEqual(plan["upgrades"], [{"deployment_id": "d1", "package": "libz",
+        self.assertEqual(plan["upgrades"], [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz",
                                              "version": "1.2.0"}])
         self.assertEqual(self.post("/plans", {"day": 4, "slots": 1001}, OPS)[0], 422)
         self.assertEqual(self.post("/plans", {"day": 4, "slots": -1}, OPS)[0], 422)

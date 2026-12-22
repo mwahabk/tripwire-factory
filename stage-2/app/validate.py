@@ -4,7 +4,7 @@ Every function raises ApiError(422, "validation_failed", ...) on bad input and r
 cleaned value otherwise. Rules live here and nowhere else."""
 import re
 
-from .versions import parse_version
+from .versions import ECOSYSTEMS, sortkey
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -68,12 +68,24 @@ def package_name(value):
     return value
 
 
-def version(value, name="version"):
-    """A version text, returned as a tuple."""
+def ecosystem(value):
+    """An ecosystem name."""
+    if not isinstance(value, str) or value not in ECOSYSTEMS:
+        bad("ecosystem must be one of %s" % ", ".join(ECOSYSTEMS))
+    return value
+
+
+def optional_ecosystem(body):
+    """The ecosystem of a request body, `plain` when it names none."""
+    return ecosystem(body["ecosystem"]) if "ecosystem" in body else "plain"
+
+
+def version(value, eco, name="version"):
+    """A version text of an ecosystem, returned as its sort key."""
     try:
-        return parse_version(value)
+        return sortkey(eco, value)
     except ValueError:
-        bad("%s is not a version" % name)
+        bad("%s is not a %s version" % (name, eco))
     return None
 
 
@@ -98,15 +110,15 @@ def token_text(value):
     return value
 
 
-def ranges(value):
-    """1 to 10 ranges; returns (texts, pairs)."""
+def ranges(value, eco):
+    """1 to 10 ranges in an ecosystem; returns (texts, pairs of sort keys)."""
     if not isinstance(value, list) or not 1 <= len(value) <= 10:
         bad("ranges must hold 1 to 10 ranges")
     texts, pairs = [], []
     for one in value:
         obj(one, ("introduced", "fixed"))
-        lo = None if one["introduced"] is None else version(one["introduced"], "introduced")
-        hi = None if one["fixed"] is None else version(one["fixed"], "fixed")
+        lo = None if one["introduced"] is None else version(one["introduced"], eco, "introduced")
+        hi = None if one["fixed"] is None else version(one["fixed"], eco, "fixed")
         if lo is not None and hi is not None and not lo < hi:
             bad("introduced must be older than fixed")
         texts.append({"introduced": one["introduced"], "fixed": one["fixed"]})

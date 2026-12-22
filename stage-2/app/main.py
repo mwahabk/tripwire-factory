@@ -5,7 +5,7 @@ import sys
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .service import MAX_BODY, Service, data_dir
+from .service import MAX_BODY, Page, Service, data_dir
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -36,10 +36,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, body)
 
     def _send(self, status, body):
-        data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
+        kind = "application/json"
+        if isinstance(body, Page):
+            data, kind = body.html.encode("utf-8"), "text/html; charset=utf-8"
+        else:
+            data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
         self.send_response(status)
         if status != 204:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if data:
