@@ -1,0 +1,15 @@
+{
+  "workspace": "/mnt/c/df",
+  "sessions": 6,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 1728,
+      "cache_write": 1994436,
+      "cache_read": 129440132,
+      "output": 685338,
+      "first": "2026-12-22T03:55:13.786Z",
+      "last": "2026-12-22T16:11:52.919Z",
+      "sessions": 6
+    }
+  }
+}
