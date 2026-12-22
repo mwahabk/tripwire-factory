@@ -13,7 +13,8 @@ import math
 
 # --- tunables (module-level constants only) -------------------------------------------------
 EXPLOIT_MEAN_DAYS = 10.0   # mean days from publication to exploitation, given it happens
-EXTRA_HORIZON = 0          # days added to the gap to the deployment's next window
+EXTRA_HORIZON = 7          # days added to the gap to the deployment's next window
+GAP_WEIGHT = 0.5
 EXPLOIT_MULT = 10
 OVERDUE_MULT = 5
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
@@ -100,7 +101,7 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
         newer = [v for v in releases.get(pkg, ()) if v > running]
         if not newer:
             continue
-        horizon = _gap(dep["windows"], day) + EXTRA_HORIZON
+        horizon = max(1, int(round(GAP_WEIGHT * _gap(dep["windows"], day))) + int(EXTRA_HORIZON))
         crit = dep["criticality"]
         exp_ids = {aid for aid, _ in exps}
 

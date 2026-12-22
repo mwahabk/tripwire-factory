@@ -29,8 +29,14 @@ def main():
     ap.add_argument("--seeds", default="0-39")
     ap.add_argument("--large", action="store_true")
     ap.add_argument("--policies", default="baseline,planner")
+    ap.add_argument("--set", action="append", default=[])
+    ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
     lo, hi = (int(x) for x in a.seeds.split("-"))
+    import planner as _pl
+    for kv in a.set:
+        k, v = kv.split("=")
+        setattr(_pl, k, int(v) if float(v).is_integer() else float(v))
     pols = {}
     for name in a.policies.split(","):
         mod = importlib.import_module("baseline" if name == "baseline" else name)
@@ -45,7 +51,7 @@ def main():
         names = list(pols)
         r = res[names[-1]][0] / max(1, res[names[0]][0])
         ratios.append(r)
-        print(seed, {n: res[n][0] for n in pols}, f"ratio {r:.3f}", flush=True)
+        if not a.quiet: print(seed, {n: res[n][0] for n in pols}, f"ratio {r:.3f}", flush=True)
     print("TOTAL", tot, "mean ratio %.4f worst ratio %.4f" % (sum(ratios) / len(ratios), max(ratios)),
           "max plan s %.3f" % worst)
 
