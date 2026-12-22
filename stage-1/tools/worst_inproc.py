@@ -17,4 +17,4 @@ for d,dep in deps.items():
         v=dep["packages"][x["package"]]
         if any(lo<=v<hi for lo,hi in x["ranges"]): op[(d,a)]=0
 print(len(op),"open")
-t=time.perf_counter(); out=planner.choose_upgrades(10,1000,deps,rel,adv,op); print(len(out),"upgrades %.3fs"%(time.perf_counter()-t))
+t=time.perf_counter(); out=planner.choose_upgrades(10,1000,deps,rel,adv,op); print(len(out),"upgrades %.3fs"%(time.perf_counter()-t)); import hashlib; print(hashlib.md5(repr(sorted(out)).encode()).hexdigest())
