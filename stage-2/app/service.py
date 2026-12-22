@@ -3,29 +3,47 @@
 `Service.handle` is the only entry point of the HTTP layer. One lock covers a whole request, so
 requests are applied one after another; a journal record is durable before the response."""
 import bisect
+import inspect
 import json
 import os
 import re
 import threading
 import urllib.parse
 
-from . import planner
+from . import baseline_planner
 from . import validate as v
 from .journal import Journal
-from .state import State, validate_reset
-from .versions import fmt_version
+from .state import State, scope_of, validate_reset
+from .versions import ECOSYSTEMS, sortkey
+
+try:
+    from . import planner
+    _PARAMS = inspect.signature(planner.choose_upgrades).parameters
+    if "frozen" not in _PARAMS:          # a stage-1 planner: not the stage-2 interface
+        raise ImportError("planner.py is not the stage-2 planner")
+except ImportError:
+    planner, _PARAMS = baseline_planner, inspect.signature(
+        baseline_planner.choose_upgrades).parameters
+
+try:
+    from .dashboard import DASHBOARD_HTML
+except ImportError:
+    DASHBOARD_HTML = "<!doctype html><title>Exposure</title><h1>Exposure dashboard</h1>"
 
 MAX_BODY = 64 * 1024 * 1024
 COMPACT_AFTER = 100000
 
-# (method, path pattern, handler name, callers that may call it)
+# (method, path pattern, handler name, callers that may call it; None = nobody is checked)
 ROUTES = [
     ("GET", r"/health", "health", None),
+    ("GET", r"/dashboard", "dashboard", None),
     ("POST", r"/_test/reset", "reset", None),
     ("GET", r"/_test/export", "export", None),
     ("POST", r"/_test/import", "import_state", None),
     ("POST", r"/tokens", "tokens", ("ops",)),
     ("POST", r"/releases", "releases", ("feed",)),
+    ("POST", r"/yanks", "yanks", ("feed",)),
+    ("POST", r"/freezes", "freezes", ("ops", "team")),
     ("POST", r"/advisories", "advisories", ("feed",)),
     ("POST", r"/advisories/([^/]+)/exploited", "exploited", ("feed",)),
     ("GET", r"/advisories/([^/]+)", "get_advisory", ("ops",)),
@@ -39,6 +57,13 @@ ROUTES = [
 ROUTES = [(m, re.compile(p), h, c) for m, p, h, c in ROUTES]
 LIMIT = re.compile(r"[0-9]{1,9}")
 AFTER = re.compile(r"([A-Za-z0-9_.:-]{1,64})/([A-Za-z0-9_.:-]{1,64})")
+
+
+class Page:  # pylint: disable=too-few-public-methods
+    """An HTML response body."""
+
+    def __init__(self, html):
+        self.html = html
 
 
 def error(status, code, message):
@@ -89,8 +114,8 @@ class Service:  # pylint: disable=too-many-public-methods
                     self.state.apply(op)
             idem = rec.get("idem")
             if idem:
-                role, key, path, body, status, resp = idem
-                self.state.idem[(role, key)] = (path, body, status, resp)
+                scope, key, path, body, status, resp = idem
+                self.state.idem[(scope, key)] = (path, body, status, resp)
         self.journal.open()
         if len(records) > COMPACT_AFTER:
             self.journal.replace_with({"op": {"t": "import", "doc": self.state.export()}})
@@ -98,7 +123,7 @@ class Service:  # pylint: disable=too-many-public-methods
     # ---- entry point -------------------------------------------------------------------
 
     def handle(self, method, target, headers, raw):
-        """Returns (status, body object or None)."""
+        """Returns (status, body object, Page or None)."""
         try:
             parsed = urllib.parse.urlsplit(target)
             path = urllib.parse.unquote(parsed.path)
@@ -138,11 +163,15 @@ class Service:  # pylint: disable=too-many-public-methods
             raise v.ApiError(403, "forbidden", "this caller may not do that")
         return who
 
-    # ---- test endpoints ----------------------------------------------------------------
+    # ---- test endpoints and pages ------------------------------------------------------
 
     def do_health(self, *_):
         """GET /health"""
         return {"status": "ok"}, 200
+
+    def do_dashboard(self, *_):
+        """GET /dashboard"""
+        return Page(DASHBOARD_HTML), 200
 
     def do_reset(self, _callers, _args, _path, _query, _headers, raw):
         """POST /_test/reset"""
@@ -168,14 +197,15 @@ class Service:  # pylint: disable=too-many-public-methods
 
     # ---- the generic state-changing request --------------------------------------------
 
-    def mutate(self, role, path, headers, raw, parse, decide):  # pylint: disable=too-many-arguments,too-many-positional-arguments
-        """Body checks, idempotency, stale_time, then `decide(data)` -> (status, body, op)."""
+    def mutate(self, who, path, headers, raw, parse, decide):  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        """Body checks, idempotency, stale_time, then `decide(data)` -> (body, status, op)."""
+        scope = scope_of(who)
         body = read_json(raw)
         key = v.key_header(headers.get("Idempotency-Key"))
         data = parse(body)
         text = canon(body)
         state = self.state
-        prior = state.idem.get((role, key))
+        prior = state.idem.get((scope, key))
         if prior is not None:
             if prior[0] == path and prior[1] == text:
                 return prior[3], prior[2]
@@ -190,42 +220,72 @@ class Service:  # pylint: disable=too-many-public-methods
             resp, status = error(err.status, err.code, err.message)
             op = None
         record = (path, text, status, resp)
-        self.journal.append({"op": op, "idem": [role, key, path, text, status, resp]})
+        self.journal.append({"op": op, "idem": [scope, key, path, text, status, resp]})
         if op is not None:
             state.apply(op)
-        state.idem[(role, key)] = record
+        state.idem[(scope, key)] = record
         return resp, status
 
-    # ---- releases and advisories -------------------------------------------------------
+    # ---- releases, yanks and advisories ------------------------------------------------
 
     def do_releases(self, callers, _args, path, _query, headers, raw):
         """POST /releases"""
         who = self.caller(callers, headers)
 
         def parse(body):
-            v.obj(body, ("package", "version", "day"))
-            v.version(body["version"])
-            return {"package": v.package_name(body["package"]), "version": body["version"],
-                    "day": v.day(body["day"])}
+            v.obj(body, ("package", "version", "day"), ("ecosystem",))
+            eco = v.optional_ecosystem(body)
+            v.version(body["version"], eco)
+            return {"ecosystem": eco, "package": v.package_name(body["package"]),
+                    "version": body["version"], "day": v.day(body["day"])}
 
         def decide(data):
-            if v.version(data["version"]) in self.state.releases.get(data["package"], ()):
+            key = sortkey(data["ecosystem"], data["version"])
+            if key in self.state.rel_text.get((data["ecosystem"], data["package"]), ()):
                 raise v.ApiError(409, "already_released", "already released")
-            release = {"package": data["package"], "version": data["version"],
-                       "day": data["day"]}
+            release = {"ecosystem": data["ecosystem"], "package": data["package"],
+                       "version": data["version"], "day": data["day"]}
             return {"release": release}, 201, dict(release, t="release")
 
-        return self.mutate(who[0], path, headers, raw, parse, decide)
+        return self.mutate(who, path, headers, raw, parse, decide)
+
+    def do_yanks(self, callers, _args, path, _query, headers, raw):
+        """POST /yanks"""
+        who = self.caller(callers, headers)
+
+        def parse(body):
+            v.obj(body, ("package", "version", "day"), ("ecosystem",))
+            eco = v.optional_ecosystem(body)
+            v.version(body["version"], eco)
+            return {"ecosystem": eco, "package": v.package_name(body["package"]),
+                    "version": body["version"], "day": v.day(body["day"])}
+
+        def decide(data):
+            pkg = (data["ecosystem"], data["package"])
+            key = sortkey(data["ecosystem"], data["version"])
+            released = self.state.rel_text.get(pkg, {}).get(key)
+            if released is None:
+                raise v.ApiError(409, "unknown_release", "that version is not released")
+            if (pkg, key) in self.state.yanked:
+                raise v.ApiError(409, "already_yanked", "that release is already yanked")
+            yank = {"ecosystem": data["ecosystem"], "package": data["package"],
+                    "version": released, "day": data["day"]}
+            return {"yank": yank}, 200, dict(yank, t="yank")
+
+        return self.mutate(who, path, headers, raw, parse, decide)
 
     def do_advisories(self, callers, _args, path, _query, headers, raw):
         """POST /advisories"""
         who = self.caller(callers, headers)
 
         def parse(body):
-            v.obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
-            texts, _ = v.ranges(body["ranges"])
+            v.obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"),
+                  ("ecosystem",))
+            eco = v.optional_ecosystem(body)
+            texts, _ = v.ranges(body["ranges"], eco)
             return {"advisory_id": v.ident(body["advisory_id"], "advisory_id"),
-                    "package": v.package_name(body["package"]), "ranges": texts,
+                    "ecosystem": eco, "package": v.package_name(body["package"]),
+                    "ranges": texts,
                     "severity": v.integer(body["severity"], "severity", 0, 100),
                     "likelihood": v.integer(body["likelihood"], "likelihood", 0, 1000),
                     "day": v.day(body["day"])}
@@ -233,13 +293,13 @@ class Service:  # pylint: disable=too-many-public-methods
         def decide(data):
             if data["advisory_id"] in self.state.advisories:
                 raise v.ApiError(409, "already_exists", "advisory already exists")
-            advisory = {"advisory_id": data["advisory_id"], "package": data["package"],
-                        "ranges": data["ranges"], "severity": data["severity"],
-                        "likelihood": data["likelihood"], "published_day": data["day"],
-                        "exploited_day": None}
+            advisory = {"advisory_id": data["advisory_id"], "ecosystem": data["ecosystem"],
+                        "package": data["package"], "ranges": data["ranges"],
+                        "severity": data["severity"], "likelihood": data["likelihood"],
+                        "published_day": data["day"], "exploited_day": None}
             return {"advisory": advisory}, 201, dict(data, t="advisory")
 
-        return self.mutate(who[0], path, headers, raw, parse, decide)
+        return self.mutate(who, path, headers, raw, parse, decide)
 
     def do_exploited(self, callers, args, path, _query, headers, raw):
         """POST /advisories/{id}/exploited"""
@@ -259,7 +319,7 @@ class Service:  # pylint: disable=too-many-public-methods
             return {"advisory": record}, 200, {"t": "exploit", "id": adv["advisory_id"],
                                                "day": data["day"]}
 
-        return self.mutate(who[0], path, headers, raw, parse, decide)
+        return self.mutate(who, path, headers, raw, parse, decide)
 
     def do_get_advisory(self, callers, args, _path, _query, headers, _raw):
         """GET /advisories/{id}"""
@@ -290,26 +350,31 @@ class Service:  # pylint: disable=too-many-public-methods
                 v.bad("packages must be a list")
             seen = {}
             for one in body["packages"]:
-                v.obj(one, ("package", "version"))
+                v.obj(one, ("package", "version"), ("ecosystem",))
+                eco = v.optional_ecosystem(one)
                 name = v.package_name(one["package"])
-                v.version(one["version"])
-                if name in seen:
+                v.version(one["version"], eco)
+                if (eco, name) in seen:
                     v.bad("a package is listed twice")
-                seen[name] = one["version"]
-            return {"day": v.day(body["day"]), "packages": sorted(seen.items())}
+                seen[(eco, name)] = one["version"]
+            return {"day": v.day(body["day"]),
+                    "packages": [[e, n, t] for (e, n), t in sorted(seen.items())]}
 
         def decide(data):
-            for name, text in data["packages"]:
-                if v.version(text) not in self.state.releases.get(name, ()):
-                    raise v.ApiError(409, "unknown_release", "%s %s is not released" % (name, text))
-            running = {n: v.version(t) for n, t in data["packages"]}
+            running = {}
+            for eco, name, text in data["packages"]:
+                key = sortkey(eco, text)
+                if key not in self.state.rel_text.get((eco, name), ()):
+                    raise v.ApiError(409, "unknown_release",
+                                     "%s %s %s is not released" % (eco, name, text))
+                running[(eco, name)] = (key, text)
             record = self.state.deployment_record(dep_id, packages=running,
                                                   last_scan_day=data["day"])
             return ({"deployment": record}, 200,
                     {"t": "scan", "dep": dep_id, "day": data["day"],
-                     "packages": [list(p) for p in data["packages"]]})
+                     "packages": data["packages"]})
 
-        return self.mutate(who[0], path, headers, raw, parse, decide)
+        return self.mutate(who, path, headers, raw, parse, decide)
 
     def do_changes(self, callers, args, path, _query, headers, raw):
         """POST /deployments/{id}/changes"""
@@ -334,13 +399,32 @@ class Service:  # pylint: disable=too-many-public-methods
             return {"deployment": record}, 200, dict(changes, t="change", dep=dep_id,
                                                      day=data["day"])
 
-        return self.mutate(who[0], path, headers, raw, parse, decide)
+        return self.mutate(who, path, headers, raw, parse, decide)
 
     def do_get_deployment(self, callers, args, _path, _query, headers, _raw):
         """GET /deployments/{id}"""
         who = self.caller(callers, headers)
         self.deployment_for(who, args[0])
         return {"deployment": self.state.deployment_record(args[0])}, 200
+
+    def do_freezes(self, callers, _args, path, _query, headers, raw):
+        """POST /freezes"""
+        who = self.caller(callers, headers)
+
+        def parse(body):
+            v.obj(body, ("deployment_id", "from", "until", "day"))
+            day = v.day(body["day"])
+            start = v.integer(body["from"], "from", day)
+            return {"deployment_id": v.ident(body["deployment_id"], "deployment_id"), "day": day,
+                    "from": start, "until": v.integer(body["until"], "until", start)}
+
+        def decide(data):
+            self.deployment_for(who, data["deployment_id"])
+            freeze = {"deployment_id": data["deployment_id"], "from": data["from"],
+                      "until": data["until"], "day": data["day"]}
+            return {"freeze": freeze}, 201, dict(freeze, t="freeze")
+
+        return self.mutate(who, path, headers, raw, parse, decide)
 
     # ---- tokens ------------------------------------------------------------------------
 
@@ -373,11 +457,11 @@ class Service:  # pylint: disable=too-many-public-methods
                 shown = {"team_id": data["team_id"], "day": data["day"]}
             return {"token": shown}, 200, dict(data, t="token")
 
-        return self.mutate(who[0], path, headers, raw, parse, decide)
+        return self.mutate(who, path, headers, raw, parse, decide)
 
     # ---- exposures, summary ------------------------------------------------------------
 
-    def do_exposures(self, callers, _args, _path, query, headers, _raw):  # pylint: disable=too-many-locals
+    def do_exposures(self, callers, _args, _path, query, headers, _raw):  # pylint: disable=too-many-locals,too-many-branches
         """GET /exposures"""
         who = self.caller(callers, headers)
         state = self.state
@@ -396,6 +480,8 @@ class Service:  # pylint: disable=too-many-public-methods
             if not found:
                 v.bad("after must be <deployment_id>/<advisory_id>")
             after = (found.group(1), found.group(2))
+        if "ecosystem" in one and one["ecosystem"] not in ECOSYSTEMS:
+            v.bad("ecosystem must be one of %s" % ", ".join(ECOSYSTEMS))
         if "deployment_id" in one:
             keys = sorted((one["deployment_id"], a) for a in state.dep_exp.get(
                 one["deployment_id"], ()))
@@ -404,6 +490,8 @@ class Service:  # pylint: disable=too-many-public-methods
                           for k in ((d, a) for a in state.dep_exp.get(d, ())))
         else:
             keys = state.sorted_keys()
+        if "ecosystem" in one:
+            keys = [k for k in keys if state.exp[k]["package"][0] == one["ecosystem"]]
         start = bisect.bisect_right(keys, after) if after else 0
         page = keys[start:start + limit + 1]
         return {"exposures": [state.exposure_record(k, state.exp[k]) for k in page[:limit]],
@@ -427,38 +515,57 @@ class Service:  # pylint: disable=too-many-public-methods
         def decide(data):
             if data["day"] in self.state.plans:
                 raise v.ApiError(409, "already_planned", "that day has a plan")
-            upgrades = [{"deployment_id": d, "package": p, "version": fmt_version(t)}
-                        for d, p, t in self.choose(data["day"], data["slots"])]
+            upgrades = self.choose(data["day"], data["slots"])
             plan = {"day": data["day"], "slots": data["slots"], "upgrades": upgrades}
             return {"plan": plan}, 201, dict(plan, t="plan")
 
-        return self.mutate(who[0], path, headers, raw, parse, decide)
+        return self.mutate(who, path, headers, raw, parse, decide)
 
-    def choose(self, day, slots):
-        """The planner's upgrades, held to rule 3 whatever the planner returns."""
+    def choose(self, day, slots):  # pylint: disable=too-many-locals
+        """The planner's upgrades as plan records, held to rule 3 whatever the planner returns."""
         state = self.state
         deployments = {d: {"criticality": dep["criticality"], "windows": frozenset(dep["windows"]),
-                           "packages": dict(dep["packages"])}
+                           "packages": {p: kt[0] for p, kt in dep["packages"].items()}}
                        for d, dep in state.deployments.items()}
-        advisories = {a: {"package": adv["package"], "ranges": list(adv["ranges"]),
+        releases = {pkg: [(k, state.rel_text[pkg][k]) for k in keys
+                          if (pkg, k) not in state.yanked]
+                    for pkg, keys in state.rel_keys.items()}
+        advisories = {a: {"key": adv["key"], "ranges": list(adv["ranges"]),
                           "severity": adv["severity"], "likelihood": adv["likelihood"],
                           "published_day": adv["published_day"],
                           "exploited_day": adv["exploited_day"]}
                       for a, adv in state.advisories.items()}
         opened = {k: e["opened_day"] for k, e in state.exp.items()}
-        chosen = planner.choose_upgrades(day, slots, deployments, state.releases, advisories,
-                                         opened)
-        out, done = [], set()
-        for dep_id, package, version in chosen:
+        frozen = state.frozen_on(day)
+        extra = {}
+        if "future_freezes" in _PARAMS:
+            extra["future_freezes"] = {d: [s for s in spans if s[1] >= day]
+                                       for d, spans in state.freezes.items()}
+        chosen = planner.choose_upgrades(day, slots, deployments, releases, advisories, opened,
+                                         frozen, **extra)
+        out, done, shared, cost = [], set(), set(), 0
+        for dep_id, pkg, text in chosen:
             dep = deployments.get(dep_id)
-            running = dep["packages"].get(package) if dep else None
-            if (running is None or day % 7 not in dep["windows"] or (dep_id, package) in done
-                    or version <= running or version not in state.releases.get(package, ())
-                    or len(out) >= slots):
+            if dep is None or dep_id in frozen or day % 7 not in dep["windows"] \
+                    or not isinstance(pkg, tuple) or len(pkg) != 2:
                 continue
-            done.add((dep_id, package))
-            out.append((dep_id, package, version))
-        out.sort(key=lambda u: (u[0], u[1]))
+            running = dep["packages"].get(pkg)
+            try:
+                key = sortkey(pkg[0], text)
+            except ValueError:
+                continue
+            if running is None or (dep_id, pkg) in done or key <= running \
+                    or not state.released(pkg, key) or (pkg, key) in state.yanked:
+                continue
+            price = 0 if pkg[0] != "plain" and (pkg, key) in shared else 1
+            if cost + price > slots:
+                continue
+            cost += price
+            done.add((dep_id, pkg))
+            shared.add((pkg, key))
+            out.append({"deployment_id": dep_id, "ecosystem": pkg[0], "package": pkg[1],
+                        "version": state.rel_text[pkg][key]})
+        out.sort(key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
         return out
 
 
