@@ -27,8 +27,8 @@ EXPLOIT_MULT = 10
 OVERDUE_MULT = 5
 MAX_GAP = 21
 PROACTIVE = 1
-BUNDLE_NODES = 3000
-FALLBACK_NODES = 12000
+BUNDLE_NODES = 1500
+FALLBACK_NODES = 2500
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 
 
@@ -121,22 +121,42 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
         return cls, c
 
     # ---- requirements (rule 3, third sentence) ------------------------------------------
+    rev_cache = {}
+
+    def rev_of(dep_id):
+        """{required pkg: [(holder, lo, hi)]} over what the deployment runs now."""
+        r = rev_cache.get(dep_id)
+        if r is None:
+            r = {}
+            for key, v in deployments[dep_id]["packages"].items():
+                rq = requires.get(key)
+                if rq:
+                    for e in rq.get(v, ()):
+                        lo, hi = (e[1], e[2]) if len(e) == 3 else e[1]
+                        r.setdefault(e[0], []).append((key, lo, hi))
+            rev_cache[dep_id] = r
+        return r
+
     def broken(dep_id, extra):
-        """First violated requirement after `extra` ({pkg: key}) is applied together, or None:
-        (holder, required pkg, lo, hi)."""
-        running = dict(deployments[dep_id]["packages"])
-        running.update(extra)
-        for key, v in running.items():
+        """First violated requirement after `extra` ({pkg: key}) is applied together, or None."""
+        base = deployments[dep_id]["packages"]
+        for key, v in extra.items():                  # requirements of upgraded packages
             rq = requires.get(key)
-            if not rq:
-                continue
-            for e in rq.get(v, ()):
-                rp = e[0]
-                lo, hi = (e[1], e[2]) if len(e) == 3 else e[1]
-                if key in extra or rp in extra:
-                    rv = running.get(rp)
+            if rq:
+                for e in rq.get(v, ()):
+                    rp = e[0]
+                    lo, hi = (e[1], e[2]) if len(e) == 3 else e[1]
+                    rv = extra.get(rp, base.get(rp))
                     if rv is None or (lo is not None and rv < lo) or (hi is not None and rv >= hi):
                         return key, rp, lo, hi
+        rev = rev_of(dep_id)
+        for rp in extra:                              # requirements on upgraded packages
+            for holder, lo, hi in rev.get(rp, ()):
+                if holder in extra:
+                    continue
+                rv = extra[rp]
+                if (lo is not None and rv < lo) or (hi is not None and rv >= hi):
+                    return holder, rp, lo, hi
         return None
 
     nodes = [0]
@@ -364,31 +384,43 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
         bundles[counter[0]] = (dep_id, pkg, got)
         heapq.heappush(heap, (-(net / cost), 2, ("", ""), dep_id, counter[0], 0, "", None))
 
-    def best_for(pkg):
-        pool = pools[pkg]
+    aggs = {}
+
+    def build_agg(pkg):
         agg = {}
-        done = picked_cls.get(pkg, ())
-        for dep_id, c in pool.items():
+        for dep_id, c in pools[pkg].items():
             for cls, (net, v, text) in c.items():
-                if cls in done:
-                    continue
                 e = agg.get(cls)
                 if e is None:
-                    agg[cls] = e = [0.0, None, v, text]
+                    agg[cls] = e = [0.0, v, text, {}]      # pos sum, key, text, {dep: net}
+                e[3][dep_id] = net
                 if net > 0:
                     e[0] += net
-                if e[1] is None or net > e[1]:
-                    e[1] = net
+        aggs[pkg] = agg
+
+    def drop_dep(pkg, d):
+        agg = aggs[pkg]
+        for cls, (net, v, text) in pools[pkg][d].items():
+            e = agg[cls]
+            del e[3][d]
+            if net > 0:
+                e[0] -= net
+
+    def best_for(pkg):
+        done = picked_cls.get(pkg, ())
         best = None
-        if not agg:
-            return None
-        for cls, (pos, single, v, text) in agg.items():
-            benefit = pos if pos > 0 else single
-            k = (benefit, v)
+        for cls, e in aggs[pkg].items():
+            if cls in done or not e[3]:
+                continue
+            benefit = e[0] if e[0] > 1e-9 else max(e[3].values())
+            k = (benefit, e[1])
             if best is None or k > best[0]:
-                best = (k, cls, text)
+                best = (k, cls, e[2])
         return best
 
+    pool_order = {pkg: sorted(pools[pkg]) for pkg in pools}
+    for pkg in pools:
+        build_agg(pkg)
     for pkg in sorted(pools):
         stamp[pkg] = 0
         b = best_for(pkg)
@@ -420,14 +452,16 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
             return (cls in pool[d] and deployments[d]["packages"][pkg] < v
                     and ok_with(d, pkg, v))
 
-        members = [d for d in sorted(pool) if can(d) and pool[d][cls][0] > 0]
+        order = [d for d in pool_order[pkg] if d in pool]
+        members = [d for d in order if can(d) and pool[d][cls][0] > 0]
         if not members:
-            ms = [d for d in sorted(pool) if can(d)]
+            ms = [d for d in order if can(d)]
             if ms:
                 members = [max(ms, key=lambda d: pool[d][cls][0])]
         if members:
             for d in members:
                 add(d, pkg, v, text)
+                drop_dep(pkg, d)
                 del pool[d]
             picked_cls.setdefault(pkg, {})[cls] = text
             picked_key[(pkg, cls)] = v
@@ -455,10 +489,13 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
     # exact fallback: any set of one deployment's upgrades that fits and closes an exposure
     if len(units) < slots and requires:
         assigned = {(d, p) for d, p, _ in chosen}
+        order_g = sorted(ginfo)
         again = True
-        while again and len(units) < slots:
+        passes = 0
+        while again and len(units) < slots and passes < 2:
+            passes += 1
             again = False
-            for (dep_id, pkg) in sorted(ginfo):
+            for (dep_id, pkg) in order_g:
                 if (dep_id, pkg) in assigned:
                     continue
                 if dep_set.get(dep_id) and pkg in dep_set[dep_id]:
@@ -466,13 +503,15 @@ def choose_upgrades(day, slots, deployments, releases, advisories, open_exposure
                 if nodes[0] > BUNDLE_NODES + FALLBACK_NODES:
                     break
                 tg = closing_targets(dep_id, pkg, 99)
-                got = find_set(dep_id, pkg, tg, slots - len(units), nodes[0] + 400)
+                got = find_set(dep_id, pkg, tg, slots - len(units), nodes[0] + 200)
                 if got:
                     for q, kt in sorted(got.items()):
                         add(dep_id, q, kt[0], kt[1])
                         assigned.add((dep_id, q))
                     again = True
-                    break
+                    if len(units) >= slots:
+                        break
+        # (one or two passes are enough: each pass walks every group once)
     if PROACTIVE and picked_cls and not requires:
         assigned = {(d, p) for d, p, _ in chosen}
         for pkg in sorted(picked_cls):
