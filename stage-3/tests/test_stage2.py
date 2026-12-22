@@ -29,7 +29,7 @@ class Ecosystems(Base):
     def test_default_and_invalid_ecosystem(self):
         r = self.release(None, "libz", "1.0.0")
         self.assertEqual(r, (201, {"release": {"ecosystem": "plain", "package": "libz",
-                                               "version": "1.0.0", "day": 0}}))
+                                               "version": "1.0.0", "day": 0, "requires": []}}))
         for bad in ("Wren", "WREN", "", "deb", 5, None, ["wren"], True):  # None is JSON null
             r = self.post("/releases", {"ecosystem": bad, "package": "libz", "version": "1.0.0", "day": 0}, FEED)
             self.assertEqual(r[0], 422, bad)

@@ -131,3 +131,21 @@ def key_header(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 200:
         bad("Idempotency-Key must be 1 to 200 characters")
     return value
+
+
+def requires(value, eco, own):
+    """The `requires` of a release: up to 10 {package, range}; returns (texts, pairs) where
+    pairs are (package name, (introduced key, fixed key))."""
+    if not isinstance(value, list) or len(value) > 10:
+        bad("requires must be a list of at most 10 requirements")
+    texts, pairs, seen = [], [], set()
+    for one in value:
+        obj(one, ("package", "range"))
+        name = package_name(one["package"])
+        if name == own or name in seen:
+            bad("a release cannot require itself or one package twice")
+        seen.add(name)
+        range_texts, range_pairs = ranges([one["range"]], eco)
+        texts.append({"package": name, "range": range_texts[0]})
+        pairs.append((name, range_pairs[0]))
+    return texts, pairs
